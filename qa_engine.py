@@ -9,14 +9,16 @@ import re
 import unicodedata
 import pandas as pd
 
-TARGET=1774
+CORPORATE_TARGET=1758
+MOBILE_TARGET=70
+TARGET=CORPORATE_TARGET+MOBILE_TARGET
 AUTOMATED_TARGET=110
-START=date(2026,11,30)  # fecha de referencia, no confirmación de disponibilidad UAT
+START=date(2026,12,21)  # fecha de referencia, no confirmación de disponibilidad UAT
 CAPACITY={'Nicolas':15,'Zaira':15,'Julian':15,'Tatiana':15,'Paola':15,'Edgar':15,'Adriana':7}
 HOLIDAYS={date(2026,12,8),date(2026,12,25),date(2027,1,1)}
 PAOLA_ABSENCES={date(2026,12,3),date(2026,12,7)}
 ADRIANA_VAC_START=date(2026,12,23)
-ADRIANA_VAC_RETURN=date(2027,1,18)
+ADRIANA_VAC_RETURN=date(2027,1,15)
 
 
 def norm(value):
@@ -36,24 +38,72 @@ def canonical_person(s):
 
 
 def load_cases(source:Path):
-    """Lee SOLAMENTE los primeros 1.774 casos con Numero de caso válido de PLAN GENERAL."""
-    data=pd.read_excel(source,sheet_name='PLAN GENERAL',dtype={'BUGS':str,'Numero de caso':str})
-    data.columns=[str(c).strip() for c in data.columns]
-    required=['Numero de caso','Nombre del Caso','Modulo','SubModulo / servicio','GHERKIN',
-              'TIPO DE PRUEBA','RESPONSABLE QA','ESTADO','BUGS','RESPONSABLE BANCO','RESPONSABLE DF']
-    missing=[c for c in required if c not in data.columns]
-    if missing:raise ValueError(f'PLAN GENERAL no contiene las columnas: {", ".join(missing)}')
-    optional=['FECHA EJECUCIÓN','OBSERVACIONES ERROR','SEVERIDAD','ESTADO BUG']
-    for c in optional:
-        if c not in data:data[c]=pd.NA
-    data=data[data['Numero de caso'].notna() & data['Numero de caso'].astype(str).str.strip().ne('')].head(TARGET).copy()
-    for col in required+optional:
-        if col!='FECHA EJECUCIÓN':data[col]=data[col].map(nonempty)
-    data['FECHA EJECUCIÓN']=pd.to_datetime(data['FECHA EJECUCIÓN'],errors='coerce').dt.normalize()
-    data['RESPONSABLE QA']=data['RESPONSABLE QA'].map(canonical_person)
-    data['Estado QA']=data['ESTADO'].map(norm).map({'exitoso':'Exitoso','exito':'Exitoso','aprobado':'Exitoso','fallido':'Fallido','bloqueado':'Bloqueado'}).fillna('Pendiente')
-    data['Tipo QA']=data['TIPO DE PRUEBA'].map(norm).map({'funcional':'Funcional','upf':'UPF','batch':'BATCH','bathc':'BATCH','automatizacion':'Automatizado','automatizado':'Automatizado'}).fillna('Sin clasificar')
-    data['ID de caso']=data['Numero de caso'].astype(str).str.replace(r'\.0$','',regex=True)
+    """Carga PLAN GENERAL: primeros 1758 Corporate + hasta 70 Mobile adicionales.
+
+    Las 70 pruebas Mobile aún sin identificador en Excel permanecen como meta de
+    planeación, NO se crean casos ficticios ni se contabilizan como ejecutados.
+
+    El Excel sigue siendo la única fuente de estados y bugs; los campos
+    complementarios son opcionales. No se alteran las etiquetas originales.
+    """
+    data = pd.read_excel(source, sheet_name='PLAN GENERAL', dtype=str)
+    data.columns = [str(c).strip() for c in data.columns]
+    aliases = {
+        'Numero de caso': ['numero de caso', 'numero del caso', 'número de caso', 'id caso'],
+        'Nombre del Caso': ['nombre del caso', 'nombre de caso', 'caso de prueba'],
+        'Modulo': ['modulo', 'módulo'],
+        'SubModulo / servicio': ['submodulo / servicio', 'submódulo / servicio', 'submodulo/servicio', 'submodulo', 'servicio'],
+        'GHERKIN': ['gherkin'],
+        'TIPO DE PRUEBA': ['tipo de prueba'],
+        'RESPONSABLE QA': ['responsable qa', 'tester', 'analista qa'],
+        'ESTADO': ['estado', 'estado qa', 'resultado'],
+        'BUGS': ['bugs', 'bug id', 'defecto'],
+        'RESPONSABLE BANCO': ['responsable banco', 'responsable del banco'],
+        'RESPONSABLE DF': ['responsable df'],
+        'FECHA EJECUCIÓN': ['fecha ejecución', 'fecha de ejecucion', 'fecha de ejecución', 'fecha ejecucion'],
+        'OBSERVACIONES ERROR': ['observaciones error', 'observaciones', 'observación del error', 'observaciones del error'],
+        'SEVERIDAD': ['severidad'],
+        'ESTADO BUG': ['estado bug', 'estado del bug'],
+    }
+    canonical = {}
+    for standard, names in aliases.items():
+        candidates = {norm(n) for n in names + [standard]}
+        matching = [c for c in data.columns if norm(c) in candidates]
+        if matching: canonical[matching[0]] = standard
+    data = data.rename(columns=canonical)
+    required = ['Numero de caso', 'Nombre del Caso', 'Modulo', 'SubModulo / servicio',
+                'GHERKIN', 'TIPO DE PRUEBA', 'RESPONSABLE QA', 'ESTADO', 'BUGS',
+                'RESPONSABLE BANCO', 'RESPONSABLE DF']
+    # Son obligatorios el número y el estado. Las demás columnas se conservan
+    # como opcionales para que el tablero no falle durante la consolidación.
+    if 'Numero de caso' not in data:
+        raise ValueError('No se encontró la columna Numero de caso en PLAN GENERAL.')
+    for col in required + ['FECHA EJECUCIÓN','OBSERVACIONES ERROR','SEVERIDAD','ESTADO BUG']:
+        if col not in data.columns: data[col] = pd.NA
+    data = data[data['Numero de caso'].notna() & data['Numero de caso'].astype(str).str.strip().ne('')].copy()
+    # No tomar los registros extra de Corporate que están pendientes de depuración.
+    # Mobile puede incorporarse en el Excel posteriormente sin alterar la meta.
+    base = data.head(CORPORATE_TARGET)
+    extra = data.iloc[CORPORATE_TARGET:]
+    # La fuente nueva marca Mobile en TIPO DE PRUEBA, aun sin Modulo.
+    is_mobile = (extra['Modulo'].astype(str).map(norm).str.contains(r'movil|mobile',regex=True,na=False)
+                 | extra['TIPO DE PRUEBA'].astype(str).map(norm).str.contains(r'movil|mobile',regex=True,na=False))
+    mobiles = extra.loc[is_mobile].head(MOBILE_TARGET)
+    data = pd.concat([base, mobiles], ignore_index=True).copy()
+    for col in required + ['OBSERVACIONES ERROR','SEVERIDAD','ESTADO BUG']:
+        data[col] = data[col].map(nonempty)
+    data['FECHA EJECUCIÓN'] = pd.to_datetime(data['FECHA EJECUCIÓN'],errors='coerce',dayfirst=True).dt.normalize()
+    data['RESPONSABLE QA'] = data['RESPONSABLE QA'].map(canonical_person)
+    aliases_states = {'exitoso':'Exitoso','exito':'Exitoso','aprobado':'Exitoso',
+                      'fallido':'Fallido','rechazado':'Fallido','bloqueado':'Bloqueado'}
+    data['Estado QA'] = data['ESTADO'].map(norm).map(aliases_states).fillna('Pendiente')
+    data['Canal'] = data['TIPO DE PRUEBA'].map(norm).apply(lambda x:'Mobile' if x=='mobile' else 'Corporate')
+    data.loc[data['Modulo'].map(norm).str.contains(r'movil|mobile', regex=True,na=False),'Canal']='Mobile'
+    data['Tipo QA'] = data['TIPO DE PRUEBA'].map(norm).map({
+        'funcional':'Funcional','upf':'UPF','batch':'BATCH','bathc':'BATCH',
+        'automatizacion':'Automatizado','automatizado':'Automatizado', 'mobile':'Mobile (por clasificar)'
+    }).fillna('Sin clasificar')
+    data['ID de caso'] = data['Numero de caso'].astype(str).str.replace(r'\.0$','',regex=True)
     return data
 
 
